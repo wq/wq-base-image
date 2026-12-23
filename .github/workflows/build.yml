@@ -1,74 +1,142 @@
 name: Build and Publish Image
 
+# Three ways to run:
+#  - Tag push (vX.Y.Z): build and publish that version (your own releases).
+#  - Schedule / manual run: if upstream images or Debian packages changed
+#    since the latest release, publish the next patch version on main.
+#    Fails instead if main has unreleased changes to the image files.
+#  - Pull request: build everything, publish nothing.
+# See .github/scripts/ for the details.
+
 on:
   push:
     tags:
       - 'v*'
+  schedule:
+    - cron: '0 6 * * *'  # daily, 06:00 UTC
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Release even if nothing changed upstream'
+        type: boolean
+        default: false
+      dry_run:
+        description: 'Build only: do not push images or create a release'
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - 'Dockerfile*'
+      - 'sshd_config'
+      - '.devcontainer/**'
+      - 'list_versions.sh'
+      - '.github/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || 'release' }}
 
 jobs:
-  build:
+  plan:
     runs-on: ubuntu-latest
-
+    timeout-minutes: 15
     permissions:
       contents: read
-      packages: write
-
+    outputs:
+      mode: ${{ steps.plan.outputs.mode }}
+      version: ${{ steps.plan.outputs.version }}
+      previous: ${{ steps.plan.outputs.previous }}
+      is_latest: ${{ steps.plan.outputs.is_latest }}
+      dry_run: ${{ steps.plan.outputs.dry_run }}
+      build: ${{ steps.plan.outputs.build }}
+      reasons: ${{ steps.plan.outputs.reasons }}
+      tags: ${{ steps.plan.outputs.tags }}
+      base_tags: ${{ steps.plan.outputs.base_tags }}
+      ssh_tags: ${{ steps.plan.outputs.ssh_tags }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # all tags
+      - id: plan
+        run: .github/scripts/plan.sh
+        env:
+          EVENT: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          FORCE: ${{ inputs.force }}
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write  # create tags and releases
+      packages: write
+    env:
+      MODE: ${{ needs.plan.outputs.mode }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      PREVIOUS: ${{ needs.plan.outputs.previous }}
+      IS_LATEST: ${{ needs.plan.outputs.is_latest }}
+      TAGS: ${{ needs.plan.outputs.tags }}
+      PUBLISH: ${{ needs.plan.outputs.dry_run != 'true' }}
+      DOCKER_BUILD_SUMMARY: false  # keep the run summary to the release notes
+
+    # All three images are built locally first and pushed together at the
+    # end, so a failed build never leaves a partial release.
+    # (Dockerfile.ssh and devcontainer.json use the local ghcr.io/wq/base:v3.)
+    steps:
+      - uses: actions/checkout@v7
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        if: env.PUBLISH == 'true'
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Docker metadata
+      - name: Image labels
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ghcr.io/wq/base
-          tags: |
-            type=semver,pattern=v{{major}}
-            type=semver,pattern={{major}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}.{{minor}}.{{patch}}
-      - name: Build and Publish Base Image
-        uses: docker/build-push-action@v5
+          tags: type=raw,value=${{ env.VERSION }}
+
+      - name: Build Base Image
+        uses: docker/build-push-action@v7
         with:
           context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          tags: ${{ needs.plan.outputs.base_tags }}
           labels: ${{ steps.meta.outputs.labels }}
-      - name: Image Tags for Dev Container
-        id: meta-dev
-        run: |
-          echo "tags=$(echo '${{ steps.meta.outputs.tags }}' | sed 's/^ghcr.io\/wq\/base://' | tr '\n' ',' | sed 's/,$//')" >> $GITHUB_OUTPUT
-      - name: Build and Publish Dev Container
+
+      - name: Build Dev Container
         uses: devcontainers/ci@v0.3
         with:
           imageName: ghcr.io/wq/dev
-          imageTag: ${{ steps.meta-dev.outputs.tags }}
+          imageTag: ${{ env.TAGS }}
           cacheFrom: ghcr.io/wq/dev
-          push: always
-      - name: Docker metadata for SSH Image
-        id: meta-ssh
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/wq/ssh
-          tags: |
-            type=semver,pattern=v{{major}}
-            type=semver,pattern={{major}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=semver,pattern={{major}}.{{minor}}.{{patch}}
-      - name: Build and Publish SSH Image
-        uses: docker/build-push-action@v5
+          push: never
+
+      - name: Build SSH Image
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: Dockerfile.ssh
-          push: true
-          tags: ${{ steps.meta-ssh.outputs.tags }}
-          labels: ${{ steps.meta-ssh.outputs.labels }}
-      - name: Summarize Software Versions
-        run: docker run -i --rm ghcr.io/wq/ssh bash < list_versions.sh >> $GITHUB_STEP_SUMMARY
+          load: true
+          tags: ${{ needs.plan.outputs.ssh_tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Release Notes
+        env:
+          REASONS: ${{ needs.plan.outputs.reasons }}
+        run: |
+          .github/scripts/release-notes.sh \
+            "${PREVIOUS:+ghcr.io/wq/ssh:${PREVIOUS#v}}" "$PREVIOUS" \
+            "ghcr.io/wq/ssh:${VERSION#v}" "$VERSION" > notes.md
+          cat notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish Images and Release
+        if: env.PUBLISH == 'true'
+        run: .github/scripts/publish.sh
+        env:
+          GH_TOKEN: ${{ github.token }}
