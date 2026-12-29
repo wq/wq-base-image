@@ -127,6 +127,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
 
       - name: Release Notes
+        id: notes
         env:
           REASONS: ${{ needs.plan.outputs.reasons }}
         run: |
@@ -135,8 +136,16 @@ jobs:
             "ghcr.io/wq/ssh:${VERSION#v}" "$VERSION" > notes.md
           cat notes.md >> "$GITHUB_STEP_SUMMARY"
 
+      # An available update may not be installable yet (e.g. held back by apt)
+      - name: Check for Empty Release
+        id: empty
+        if: env.MODE == 'auto' && steps.notes.outputs.changed == 'false' && !inputs.force
+        run: |
+          echo "::notice::Rebuild is identical to $PREVIOUS; nothing to release."
+          echo "skip=true" >> "$GITHUB_OUTPUT"
+
       - name: Publish Images and Release
-        if: env.PUBLISH == 'true'
+        if: env.PUBLISH == 'true' && steps.empty.outputs.skip != 'true'
         run: .github/scripts/publish.sh
         env:
           GH_TOKEN: ${{ github.token }}

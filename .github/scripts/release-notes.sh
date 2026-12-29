@@ -5,6 +5,9 @@
 # Usage: release-notes.sh OLD_IMAGE OLD_LABEL NEW_IMAGE NEW_LABEL
 #   OLD_IMAGE may be empty (or unavailable) for a first release.
 #   Set REASONS (Markdown list) for an automatic rebuild's header.
+#
+# Also writes changed=true|false to $GITHUB_OUTPUT (if set): whether any
+# software or package version differs from OLD_IMAGE.
 
 set -euo pipefail
 export LC_ALL=C
@@ -38,6 +41,15 @@ if [ -n "$OLD_IMAGE" ] && docker pull -q "$OLD_IMAGE" > /dev/null 2>&1; then
     version_rows "$OLD_IMAGE" > "$TMP/old_versions"
     package_list "$OLD_IMAGE" > "$TMP/old_packages"
     HAVE_OLD=true
+fi
+
+CHANGED=true
+if $HAVE_OLD && cmp -s "$TMP/old_versions" "$TMP/new_versions" &&
+    cmp -s "$TMP/old_packages" "$TMP/new_packages"; then
+    CHANGED=false
+fi
+if [ -n "${GITHUB_OUTPUT:-}" ]; then
+    echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
 fi
 
 # Marks where generated notes start, so a re-run can replace them
